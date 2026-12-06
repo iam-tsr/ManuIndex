@@ -73,7 +73,7 @@ class FaissRetriever:
             best_score = float("-inf")
 
             for index in remaining:
-                relevance = score_by_index[index]
+                relevance = -score_by_index[index]
                 diversity = max(
                     float(np.dot(self.vectors[index], self.vectors[selected_index]))
                     for selected_index in selected
