@@ -125,7 +125,6 @@ class ArchitectureEvaluator:
                 base_url=base_url,
                 embeddings=embedder,
                 datastore=datastore,
-                image_analyzer=None
             )
             
             # Index the sample document
