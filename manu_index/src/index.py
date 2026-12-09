@@ -1,20 +1,16 @@
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pymupdf4llm.helpers.image_analyzer import BaseImageAnalyzer
+from langchain_core.embeddings import Embeddings
 
 from .summary import DocumentSummary
 from .datastore import DataStore
 from .retrieval import BM25Retriever, FaissRetriever, IndexedChunk, ScoredChunk
-from .embed import Embedder
-from .parser import image_analyzer as parse_pdf_document
 
 
 DOC_TOP_K = 5
@@ -29,50 +25,46 @@ class ManuIndex:
         api_key: str,
         model_name: str,
         base_url: str,
-        embeddings: Embedder,
+        embeddings: Embeddings,
         datastore: DataStore,
-        image_analyzer: BaseImageAnalyzer | None = None,
     ):
         """
         Args:
-            api_key: API key used by PDF image analysis and summarization.
+            api_key: API key used for summarization.
             embeddings: Embedding model used to encode summaries, chunks, and queries.
-            model_name: Model name used for document summaries and PDF image analysis.
+            model_name: Model name used for document summaries.
             base_url: API base URL used for OpenAI-compatible calls.
             datastore: Local datastore used for routing metadata and document chunks.
-            image_analyzer: Preconfigured image analyzer for PDF image analysis.
         """
         self.api_key = api_key
         self.embeddings = embeddings
         self.model_name = model_name
         self.base_url = base_url
         self.datastore = datastore
-        self.image_analyzer = image_analyzer
 
     def add_document(
         self,
-        document: str | bytes | os.PathLike[str],
+        document: str,
         metadata: dict[str, Any] | None = None,
         chunk_size: int = 150,
         chunk_overlap: int = 100,
     ) -> str:
-        """Ingest text, a PDF path, or PDF bytes into local storage.
+        """Index document text. Extract text from files before calling this method.
 
         Returns:
             The generated document id.
         """
-        document_text = self._document_text(document)
-        doc_id = uuid.uuid4().hex[:6]
-        doc_metadata = self._document_metadata(
-            metadata=metadata,
-            source_name=self._source_name(document),
-        )
+        if not isinstance(document, str):
+            raise TypeError("document must be text")
 
-        summary = self._create_summary(document_text)
+        doc_id = uuid.uuid4().hex[:6]
+        doc_metadata = self._document_metadata(metadata)
+
+        summary = self._create_summary(document)
         summary_embedding = self.embeddings.embed_query(summary)
 
         chunks = self._text_splitter(
-            document=document_text,
+            document=document,
             doc_id=doc_id,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -161,48 +153,12 @@ class ManuIndex:
         """Delete all indexed documents from local storage."""
         self.datastore.clear()
 
-    def _document_text(
-        self,
-        document: str | bytes | os.PathLike[str],
-    ) -> str:
-        if isinstance(document, bytes):
-            if self._is_pdf_bytes(document):
-                return self._parse_pdf(document)
-            return document.decode("utf-8", errors="ignore")
-
-        if isinstance(document, os.PathLike):
-            document = os.fspath(document)
-
-        if not isinstance(document, str):
-            raise ValueError("document must be text, a PDF path, or PDF bytes.")
-
-        if Path(document).suffix.lower() == ".pdf":
-            return self._parse_pdf(document)
-
-        return document
-
-    def _parse_pdf(self, document: str | bytes) -> str:
-        return parse_pdf_document(document, analyzer=self.image_analyzer)
-
-    def _is_pdf_bytes(self, document: bytes) -> bool:
-        return b"%PDF" in document[:1024]
-
-    def _source_name(self, document: str | bytes | os.PathLike[str]) -> str | None:
-        if isinstance(document, os.PathLike):
-            return Path(document).name
-
-        if isinstance(document, str) and Path(document).suffix.lower() == ".pdf":
-            return Path(document).name
-
-        return None
-
     def _document_metadata(
         self,
         metadata: dict[str, Any] | None,
-        source_name: str | None,
     ) -> dict[str, Any]:
         doc_metadata = dict(metadata or {})
-        doc_metadata.setdefault("source", source_name or "unknown")
+        doc_metadata.setdefault("source", "unknown")
         doc_metadata.setdefault("created_at", datetime.now())
         return doc_metadata
 
