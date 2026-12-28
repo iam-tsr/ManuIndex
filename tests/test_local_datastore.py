@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from manu_index.src.datastore import LocalDataStore
+from manu_index import LocalDataStore
 
 
 class LocalDataStoreTests(unittest.TestCase):

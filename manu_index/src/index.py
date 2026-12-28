@@ -1,23 +1,27 @@
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any
 
-import numpy as np
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.embeddings import Embeddings
 
+from .datastore import DataStore, LocalDataStore
+from .ingestion import ingest_document
+from .retrieval.pipeline import retrieve_passages
 from .summary import DocumentSummary
-from .datastore import DataStore
-from .retrieval import BM25Retriever, FaissRetriever, IndexedChunk, ScoredChunk
 
-
-DOC_TOP_K = 5
 
 class ManuIndex:
-    """
-    ManuIndex is a class that provides functionality for indexing and searching documents.
+    """Index document text and retrieve passages from a datastore.
+
+    Args:
+        api_key: Credential for the OpenAI-compatible summarization endpoint.
+        model_name: Model used to generate document summaries at ingestion.
+        base_url: Base URL of the summarization endpoint.
+        embeddings: Model used to embed summaries, chunks, and queries. Use
+            the same model for ingestion and search on an existing index.
+        datastore: SQLite filename or path, or an existing datastore instance.
+            Defaults to ``"manu_store"`` in the current working directory.
     """
 
     def __init__(
@@ -26,143 +30,109 @@ class ManuIndex:
         model_name: str,
         base_url: str,
         embeddings: Embeddings,
-        datastore: DataStore,
-    ):
-        """
-        Args:
-            api_key: API key used for summarization.
-            embeddings: Embedding model used to encode summaries, chunks, and queries.
-            model_name: Model name used for document summaries.
-            base_url: API base URL used for OpenAI-compatible calls.
-            datastore: Local datastore used for routing metadata and document chunks.
-        """
+        datastore: str | Path | DataStore = "manu_store",
+    ) -> None:
         self.api_key = api_key
-        self.embeddings = embeddings
         self.model_name = model_name
         self.base_url = base_url
-        self.datastore = datastore
+        self.embeddings = embeddings
+        self.datastore = LocalDataStore(datastore) if isinstance(datastore, (str, Path)) else datastore
 
     def add_document(
         self,
         document: str,
         metadata: dict[str, Any] | None = None,
-        chunk_size: int = 150,
+        *,
+        chunk_size_chars: int = 150,
     ) -> str:
-        """Index document text. Extract text from files before calling this method.
+        """Index extracted text.
+
+        Args:
+            document: Plain text or Markdown, not a file path.
+            metadata: Optional document attributes. Missing ``source`` and
+                ``created_at`` fields default to ``"unknown"`` and the current time.
+            chunk_size_chars: Maximum stored chunk length in characters. Must be
+                positive. Defaults to 150. Adjacent chunks do not overlap.
 
         Returns:
-            The generated document id.
+            The generated document ID.
         """
-        if not isinstance(document, str):
-            raise TypeError("document must be text")
-
-        doc_id = uuid.uuid4().hex[:6]
-        doc_metadata = self._document_metadata(metadata)
-
-        summary = self._create_summary(document)
-        summary_embedding = self.embeddings.embed_query(summary)
-
-        chunks = self._deterministic_splitter(
+        return ingest_document(
             document=document,
-            doc_id=doc_id,
-            chunk_size=chunk_size,
+            metadata=metadata,
+            chunk_size_chars=chunk_size_chars,
+            summarize=self._create_summary,
+            embeddings=self.embeddings,
+            datastore=self.datastore,
         )
-        if not chunks:
-            self.datastore.add_document(
-                doc_id=doc_id,
-                summary=summary,
-                summary_vector=summary_embedding,
-                metadata=doc_metadata,
-                chunks=[],
-            )
-            return doc_id
-
-        vectors = self.embeddings.embed_documents([chunk.text for chunk in chunks])
-        records = [
-            {
-                "doc_id": chunk.doc_id,
-                "chunk_index": chunk.chunk_index,
-                "vector": list(vector),
-                "text": chunk.text,
-            }
-            for chunk, vector in zip(chunks, vectors)
-        ]
-        self.datastore.add_document(
-            doc_id=doc_id,
-            summary=summary,
-            summary_vector=summary_embedding,
-            metadata=doc_metadata,
-            chunks=records,
-        )
-        return doc_id
 
     def search(
         self,
         query: str,
-        top_k: int = 5,
-        top_c: int = 5,
-        lambda_mult: float = 0.8,
+        *,
+        max_results: int = 5,
+        max_routed_documents: int = 5,
+        dense_candidates_per_document: int = 5,
+        mmr_relevance_weight: float = 0.8,
+        neighbor_radius: int = 1,
     ) -> list[str]:
-        """Retrieve relevant passages for a query."""
-        if top_k <= 0:
-            return []
+        """Retrieve passages from the best-matching documents.
 
-        query_embedding = self.embeddings.embed_query(query)
-        doc_ids = self._find_collections(query_embedding, top_c=top_c)
-        chunks = self._load_chunks(doc_ids)
-        if not chunks:
-            return []
+        Args:
+            query: Text describing the information to retrieve.
+            max_results: Maximum passages to return. Defaults to 5. Zero skips search.
+            max_routed_documents: Maximum documents selected by summary similarity.
+                Defaults to 5. Zero skips search.
+            dense_candidates_per_document: Multiplier for the global candidate budget,
+                not a per-document quota. Defaults to 5. The budget is the larger of
+                ``max_results`` and this multiplier times the number of documents
+                actually routed. Zero uses ``max_results``.
+            mmr_relevance_weight: Dense selection tradeoff from 0 (favor diversity
+                after the first match) to 1 (favor vector relevance only).
+                Defaults to 0.8.
+            neighbor_radius: Maximum adjacent chunks to include on each side of
+                a match, within the same document. Defaults to 1. Zero disables
+                expansion.
 
-        candidate_k = max(top_k, DOC_TOP_K * max(1, len(doc_ids)))
-        candidates = self._dense_search(
-            chunks=chunks,
-            query_embedding=query_embedding,
-            top_k=candidate_k,
-            lambda_mult=lambda_mult,
-        )
-        expanded_chunks = self._neighbour_chunking(
-            documents=candidates,
-            chunks_by_key=self._chunks_by_key(chunks),
-        )
-        rerank_chunks = self._dedupe_chunks(expanded_chunks)
-        if len(rerank_chunks) <= top_k:
-            return [chunk.text for chunk in rerank_chunks]
+        Returns:
+            Up to ``max_results`` passage strings. Lexical reranking can return fewer.
 
-        final_results = self._sparse_search(
-            chunks=rerank_chunks,
+        Raises:
+            ValueError: If a count is negative or the relevance weight is outside [0, 1].
+        """
+        return retrieve_passages(
             query=query,
-            top_k=top_k,
+            max_results=max_results,
+            max_routed_documents=max_routed_documents,
+            dense_candidates_per_document=dense_candidates_per_document,
+            mmr_relevance_weight=mmr_relevance_weight,
+            neighbor_radius=neighbor_radius,
+            embeddings=self.embeddings,
+            datastore=self.datastore,
         )
-        return [result.chunk.text for result in final_results]
 
     def info(self) -> list[dict[str, Any]]:
-        """Return metadata for every indexed document."""
-        records = self.datastore.get_route_meta()
+        """Return each document's ID, summary, and metadata (not its vector)."""
         return [
             {
                 "doc_id": record["doc_id"],
                 "summary": record.get("summary"),
                 "metadata": record.get("metadata", {}),
             }
-            for record in records
+            for record in self.datastore.get_route_meta()
         ]
 
     def delete(self, doc_id: str) -> None:
-        """Remove a document from local storage."""
+        """Remove a document and its chunks from the datastore.
+
+        Args:
+            doc_id: Document ID returned by ``add_document`` or listed by ``info``.
+        """
         self.datastore.delete_document(doc_id)
 
     def clear(self) -> None:
-        """Delete all indexed documents from local storage."""
+        """Delete all indexed documents from the datastore."""
         self.datastore.clear()
-
-    def _document_metadata(
-        self,
-        metadata: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        doc_metadata = dict(metadata or {})
-        doc_metadata.setdefault("source", "unknown")
-        doc_metadata.setdefault("created_at", datetime.now())
-        return doc_metadata
 
     def _create_summary(self, document: str) -> str:
         return DocumentSummary(
@@ -171,131 +141,3 @@ class ManuIndex:
             base_url=self.base_url,
             model_name=self.model_name,
         ).summarize()
-
-    def _find_collections(self, query_embedding: Sequence[float], top_c: int) -> list[str]:
-        records = self.datastore.get_route_meta()
-        records = [record for record in records if record.get("summary_vector")]
-        if not records or top_c <= 0:
-            return []
-
-        matrix = np.array([record["summary_vector"] for record in records], dtype=np.float32)
-        query = np.array(query_embedding, dtype=np.float32)
-        scores = matrix @ query
-        collection_count = min(top_c, len(records))
-        top_indices = np.argpartition(scores, -collection_count)[-collection_count:]
-        top_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
-        return [records[int(index)]["doc_id"] for index in top_indices]
-
-    def _load_chunks(self, doc_ids: Sequence[str]) -> list[IndexedChunk]:
-        records = self.datastore.get_document_chunks(doc_ids)
-        chunks = []
-        for record in records:
-            chunks.append(IndexedChunk(
-                doc_id=record["doc_id"],
-                chunk_index=int(record["chunk_index"]),
-                text=record["text"],
-                vector=list(record.get("vector") or []),
-            ))
-        return chunks
-
-    def _dense_search(
-        self,
-        chunks: list[IndexedChunk],
-        query_embedding: Sequence[float],
-        top_k: int,
-        lambda_mult: float,
-    ) -> list[ScoredChunk]:
-        return FaissRetriever(chunks).search(
-            query_vector=query_embedding,
-            top_k=top_k,
-            lambda_mult=lambda_mult,
-        )
-
-    def _sparse_search(
-        self,
-        chunks: list[IndexedChunk],
-        query: str,
-        top_k: int,
-    ) -> list[ScoredChunk]:
-        return BM25Retriever(chunks).search(query=query, top_k=top_k)
-
-    def _deterministic_splitter(
-        self,
-        document: str,
-        doc_id: str,
-        chunk_size: int,
-    ) -> list[IndexedChunk]:
-        documents: list[IndexedChunk] = []
-
-        for chunk_index, piece in enumerate(self._split_text(document, chunk_size)):
-            if not piece.strip():
-                continue
-
-            documents.append(IndexedChunk(
-                doc_id=doc_id,
-                chunk_index=chunk_index,
-                text=piece,
-            ))
-
-        return documents
-
-    def _split_text(self, text: str, chunk_size: int) -> list[str]:
-        if chunk_size <= 0:
-            raise ValueError("chunk_size must be greater than 0.")
-
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size,
-            chunk_overlap=0,
-            separators=["\n\n", "\n", " "],
-        )
-        return text_splitter.split_text(text)
-
-    def _chunks_by_key(self, chunks: list[IndexedChunk]) -> dict[tuple[str, int], IndexedChunk]:
-        return {chunk.key: chunk for chunk in chunks}
-
-    def _neighbour_chunking(
-        self,
-        documents: list[ScoredChunk],
-        chunks_by_key: dict[tuple[str, int], IndexedChunk],
-    ) -> list[IndexedChunk]:
-        expanded_documents: list[IndexedChunk] = []
-        used_chunk_keys: set[tuple[str, int]] = set()
-
-        for result in documents:
-            chunk = result.chunk
-            if chunk.key in used_chunk_keys:
-                continue
-
-            neighbour_keys = [
-                (chunk.doc_id, index)
-                for index in (chunk.chunk_index - 1, chunk.chunk_index, chunk.chunk_index + 1)
-                if (chunk.doc_id, index) in chunks_by_key
-                and (chunk.doc_id, index) not in used_chunk_keys
-            ]
-            if not neighbour_keys:
-                continue
-
-            page_content = "\n".join(chunks_by_key[key].text for key in neighbour_keys)
-            metadata = dict(chunk.metadata)
-            metadata["chunk_indices"] = [key[1] for key in neighbour_keys]
-            expanded_documents.append(IndexedChunk(
-                doc_id=chunk.doc_id,
-                chunk_index=chunk.chunk_index,
-                text=page_content,
-                metadata=metadata,
-            ))
-            used_chunk_keys.update(neighbour_keys)
-
-        return expanded_documents
-
-    def _dedupe_chunks(self, chunks: list[IndexedChunk]) -> list[IndexedChunk]:
-        seen: set[str] = set()
-        unique_documents: list[IndexedChunk] = []
-
-        for chunk in chunks:
-            if chunk.text in seen:
-                continue
-            seen.add(chunk.text)
-            unique_documents.append(chunk)
-
-        return unique_documents

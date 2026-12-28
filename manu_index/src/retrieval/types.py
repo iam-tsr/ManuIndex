@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 
 @dataclass
@@ -9,8 +9,7 @@ class IndexedChunk:
     doc_id: str
     chunk_index: int
     text: str
-    vector: list[float] | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
+    vector: Sequence[float] | None = None
 
     @property
     def key(self) -> tuple[str, int]:
