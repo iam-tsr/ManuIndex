@@ -1,48 +1,38 @@
 from __future__ import annotations
 
 import re
-from typing import Sequence
+from collections.abc import Sequence
 
 import numpy as np
 from rank_bm25 import BM25Okapi
 
-from .types import IndexedChunk, ScoredChunk
 
-
-TOKEN_PATTERN = re.compile(r"\b\w+\b")
+_TOKEN_PATTERN = re.compile(r"\b\w+\b")
 
 
 class BM25Retriever:
-    def __init__(self, chunks: Sequence[IndexedChunk]):
-        self.chunks = list(chunks)
-        self.tokenized_documents = [self._tokenize(chunk.text) for chunk in self.chunks]
-        self.index = (
-            BM25Okapi(self.tokenized_documents)
-            if self.chunks and any(self.tokenized_documents)
-            else None
-        )
+    def __init__(self, passages: Sequence[str]):
+        self.passages = passages
+        tokenized_passages = [_tokenize(passage) for passage in passages]
+        self.index = BM25Okapi(tokenized_passages) if any(tokenized_passages) else None
 
-    def search(self, query: str, top_k: int) -> list[ScoredChunk]:
-        if self.index is None or top_k <= 0:
+    def search(self, query: str, *, max_results: int) -> list[str]:
+        return [self.passages[index] for index in self.rank_indices(query, max_results=max_results)]
+
+    def rank_indices(self, query: str, *, max_results: int) -> list[int]:
+        if self.index is None or max_results <= 0:
             return []
 
-        query_tokens = self._tokenize(query)
+        query_tokens = _tokenize(query)
         if not query_tokens:
             return []
 
         scores = self.index.get_scores(query_tokens)
-        if len(scores) == 0:
-            return []
+        count = min(max_results, len(scores))
+        best_indices = np.argpartition(scores, -count)[-count:]
+        best_indices = best_indices[np.argsort(scores[best_indices])[::-1]]
+        return [int(index) for index in best_indices if scores[index] > 0]
 
-        top_k = min(top_k, len(scores))
-        indices = np.argpartition(scores, -top_k)[-top_k:]
-        indices = indices[np.argsort(scores[indices])[::-1]]
 
-        return [
-            ScoredChunk(chunk=self.chunks[int(index)], score=float(scores[int(index)]))
-            for index in indices
-            if scores[int(index)] > 0
-        ]
-
-    def _tokenize(self, text: str) -> list[str]:
-        return TOKEN_PATTERN.findall(text.lower())
+def _tokenize(text: str) -> list[str]:
+    return _TOKEN_PATTERN.findall(text.lower())

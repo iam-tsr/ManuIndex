@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from manu_index import ManuIndex
-from manu_index.src.datastore import LocalDataStore
+from langchain_core.embeddings import Embeddings
+
+from manu_index import LocalDataStore, ManuIndex
 
 
-class StaticEmbedder:
+class StaticEmbedder(Embeddings):
     def embed_query(self, query: str) -> list[float]:
         return [1.0, 0.0]
 
@@ -32,13 +34,43 @@ class ManuIndexLocalDataStoreTests(unittest.TestCase):
     def make_index(self) -> tuple[LocalDataStore, ManuIndex]:
         store = LocalDataStore(self.db_path)
         index = SummarylessManuIndex(
-            api_key="test-key",
-            model_name="test-model",
-            base_url="http://localhost",
+            "", "", "",
             embeddings=StaticEmbedder(),
             datastore=store,
         )
         return store, index
+
+    def test_default_datastore_persists_to_manu_store(self) -> None:
+        previous_directory = Path.cwd()
+        os.chdir(self.temp_dir.name)
+        try:
+            index = SummarylessManuIndex("", "", "", StaticEmbedder())
+            store = index.datastore
+            self.assertIsInstance(store, LocalDataStore)
+            with store:
+                doc_id = index.add_document("default store passage")
+
+            with LocalDataStore(Path(self.temp_dir.name) / "manu_store") as reopened:
+                self.assertEqual(
+                    reopened.get_document_chunks([doc_id])[0]["text"],
+                    "default store passage",
+                )
+        finally:
+            os.chdir(previous_directory)
+
+    def test_custom_datastore_filename_and_path(self) -> None:
+        for name in ("research.sqlite3", "notes.sqlite3"):
+            path = Path(self.temp_dir.name) / name
+            datastore = str(path) if name == "research.sqlite3" else path
+            with self.subTest(datastore=datastore):
+                index = SummarylessManuIndex("", "", "", StaticEmbedder(), datastore=datastore)
+                store = index.datastore
+                self.assertIsInstance(store, LocalDataStore)
+                with store:
+                    doc_id = index.add_document(name)
+
+                with LocalDataStore(path) as reopened:
+                    self.assertEqual(reopened.get_document_chunks([doc_id])[0]["text"], name)
 
     def test_add_search_delete_and_clear_use_local_storage(self) -> None:
         store, index = self.make_index()
@@ -59,7 +91,7 @@ class ManuIndexLocalDataStoreTests(unittest.TestCase):
                 }
             ])
 
-            results = index.search("alpha", top_k=1)
+            results = index.search("alpha", max_results=1)
             self.assertEqual(results, ["alpha beta retrieval document"])
 
             index.delete(doc_id)

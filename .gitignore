@@ -12,6 +12,8 @@
 /bin/
 .venv/
 __pycache__/
+/manu_store
+/manu_store-*
 
 # Python package build outputs
 /dist/
